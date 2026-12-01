@@ -128,7 +128,7 @@ jobs:
           host: ${{ secrets.EC2_API_HOST }}
           username: ubuntu
           key: ${{ secrets.EC2_SSH_KEY }}
-          source: "main.py,app.py,accounts.py,requirements.txt,requirements-auth.txt,schema.sql,modelo.pkl,modelo_capacidade_escoamento.pkl,data/,service/,repository/"
+          source: "main.py,app.py,accounts.py,requirements.txt,requirements-auth.txt,schema.sql,modelo.pkl,modelo_capacidade_escoamento.pkl,best.pt,data/,service/,repository/"
           target: /opt/prevision-api
 
       - name: Criar ambiente, instalar dependencias e reiniciar

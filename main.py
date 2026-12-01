@@ -83,7 +83,8 @@ except Exception as e:
 BUEIROS_CACHE_TTL_S = 3600  # segundos que o CSV fica em memoria antes de baixar de novo
 RAIO_BUSCA_M = 350
 # Modelo de imagem (YOLO, deteccao). Configuracao opcional no .env:
-#   MODELO_IMAGEM_PATH (padrao best.pt), IMAGEM_CONF (confianca minima, padrao 0.25)
+#   MODELO_IMAGEM_PATH (padrao best.pt ao lado de main.py; caminhos configurados
+#   relativos ao diretorio de execucao), IMAGEM_CONF (confianca minima, padrao 0.25)
 #   IMAGEM_CLASSES_ALAGAMENTO: nomes das classes que significam alagamento, separados
 #     por virgula (ver YOLO("best.pt").names). Se vazio, vale qualquer classe cujo nome
 #     contenha alag/flood/agua/water/enchente/inunda.
@@ -123,7 +124,7 @@ def _ler_csv_s3() -> pd.DataFrame:
         os.replace(tmp, saida)
     except Exception as e:
         codigo = getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
-        logger.error("Falha ao baixar s3://%s/%s [%s] %s", bucket, key, codigo, exc_info=True)
+        logger.error("Falha ao baixar s3://%s/%s [%s]", bucket, key, codigo, exc_info=True)
         if not saida.exists():
             raise BueirosIndisponivelError(codigo) from e
         logger.warning("Usando copia local anterior: %s", saida)
@@ -323,7 +324,7 @@ def _obter_modelo_imagem():
     """Carrega o YOLO sob demanda (a API sobe mesmo sem best.pt/ultralytics)."""
     with _lock_imagem:
         if _modelo_imagem["m"] is None:
-            caminho = os.environ.get("MODELO_IMAGEM_PATH") or "best.pt"
+            caminho = os.environ.get("MODELO_IMAGEM_PATH") or str(Path(__file__).resolve().with_name("best.pt"))
             try:
                 _modelo_imagem["m"] = YOLO(caminho)
             except Exception as e:
