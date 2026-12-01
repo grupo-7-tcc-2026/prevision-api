@@ -77,6 +77,7 @@ BUEIROS_CACHE_TTL_S = 3600
 RAIO_BUSCA_M = 350
 MAX_IMAGEM_BYTES = 5 * 1024 * 1024
 IMAGEM_MAX_DETECCOES = 50
+LIXO_QTD_ALTO_RISCO = int(os.environ.get("IMAGEM_LIXO_ALTO") or 5)
 CAPACIDADE_MAX_VALIDA = 1000.0  
 
 def _normalizar(texto: str) -> str:
@@ -352,7 +353,7 @@ def _metricas_modelo_imagem(modelo):
 
 
 def _analisar_imagem(img: Image.Image) -> dict:
-    """Roda o YOLO (deteccao) e devolve um resumo serializavel."""
+    """Roda o YOLO (deteccao de lixo) e devolve se ha lixo e quantos itens."""
     try:
         modelo = _obter_modelo_imagem()
         conf_min = float(os.environ.get("IMAGEM_CONF") or 0.25)
@@ -364,30 +365,24 @@ def _analisar_imagem(img: Image.Image) -> dict:
         logger.exception("Falha na inferencia do modelo de imagem")
         return {"disponivel": False, "erro": "Falha ao analisar a imagem."}
 
-    nomes = resultado.names
     caixas = resultado.boxes
     deteccoes = []
     if caixas is not None and len(caixas):
-        for c, p, xyxy in zip(caixas.cls.tolist(), caixas.conf.tolist(), caixas.xyxy.tolist()):
+        for p, xyxy in zip(caixas.conf.tolist(), caixas.xyxy.tolist()):
             deteccoes.append({
-                "classe": str(nomes[int(c)]),
                 "confianca": round(float(p), 4),
                 "caixa": dict(zip(("x1", "y1", "x2", "y2"), (round(float(v), 1) for v in xyxy))),
             })
     deteccoes.sort(key=lambda d: d["confianca"], reverse=True)
-    contagem: dict = {}
-    for d in deteccoes:
-        contagem[d["classe"]] = contagem.get(d["classe"], 0) + 1
     confs = [d["confianca"] for d in deteccoes]
     return {
         "disponivel": True,
-        "probabilidade_alagamento": max(confs, default=0.0),
+        "tem_lixo": len(deteccoes) > 0,
+        "quantidade_lixo": len(deteccoes),
         "assertividade": round(sum(confs) / len(confs), 4) if confs else None,
         "metricas_modelo": _metricas_modelo_imagem(modelo),
         "confianca_minima": conf_min,
         "imagem": {"largura": img.width, "altura": img.height},
-        "total_deteccoes": len(deteccoes),
-        "contagem_por_classe": contagem,
         "deteccoes": deteccoes[:IMAGEM_MAX_DETECCOES],
     }
 
@@ -400,6 +395,17 @@ def status_alagamento(
 ):
     """Sem imagem: informe OU (lat e long) OU rua."""
     return _calcular_status(lat, long, rua)
+
+
+def _aviso_lixo(status: str | None, analise: dict) -> str | None:
+    """Modelo de chuva diz 'nao alagamento', mas a foto tem muito lixo: avisa do risco."""
+    if status is None or _normalizar(status) != "nao alagamento":
+        return None
+    if not analise.get("disponivel") or analise["quantidade_lixo"] < LIXO_QTD_ALTO_RISCO:
+        return None
+    return (f"Apesar de o modelo indicar não alagamento, a imagem mostra muito lixo "
+            f"({analise['quantidade_lixo']} itens detectados). Caso chova, o lixo pode "
+            f"prejudicar o escoamento e causar alagamento.")
 
 
 _CAMPOS_STATUS = (
@@ -419,7 +425,8 @@ def status_alagamento_com_imagem(
       - so localizacao: igual ao GET;
       - so imagem: devolve apenas 'analise_imagem' (campos de chuva/bueiros = null);
       - as duas: consulta de chuva + 'analise_imagem'.
-    A analise da imagem NAO altera o status da chuva."""
+    A analise da imagem NAO altera o status da chuva. Se o status for 'Nao alagamento'
+    e houver lixo em quantidade >= LIXO_QTD_ALTO_RISCO, vem tambem 'aviso_lixo'."""
     rua = rua.strip() if rua and rua.strip() else None
     img = _ler_imagem_upload(imagem) if imagem is not None and imagem.filename else None
     tem_local = lat is not None or long is not None or rua is not None
@@ -444,7 +451,9 @@ def status_alagamento_com_imagem(
         }
 
     if img is not None:
-        resultado["analise_imagem"] = _analisar_imagem(img)
+        analise = _analisar_imagem(img)
+        resultado["analise_imagem"] = analise
+        resultado["aviso_lixo"] = _aviso_lixo(resultado.get("status"), analise)
     return resultado
 
 
@@ -512,4 +521,3 @@ def prever_risco(dados: dict):
     prob = modelo.predict_proba(df_matriz)[0][1]
 
     return {"probabilidade": float(prob)}
-    
