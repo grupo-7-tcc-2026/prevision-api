@@ -120,8 +120,7 @@ def _ler_csv_s3() -> pd.DataFrame:
         os.replace(tmp, saida)
     except Exception as e:
         codigo = getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
-        logger.error("Falha ao baixar s3://%s/%s [%s] %s", bucket, key, codigo,
-                     _DICAS_S3.get(codigo, ""), exc_info=True)
+        logger.error("Falha ao baixar s3://%s/%s [%s]", bucket, key, codigo, exc_info=True)
         if not saida.exists():
             raise BueirosIndisponivelError(codigo) from e
         logger.warning("Usando copia local anterior: %s", saida)
@@ -312,7 +311,7 @@ def _obter_modelo_imagem():
     """Carrega o YOLO sob demanda (a API sobe mesmo sem best.pt/ultralytics)."""
     with _lock_imagem:
         if _modelo_imagem["m"] is None:
-            caminho = os.environ.get("MODELO_IMAGEM_PATH") or "best.pt"
+            caminho = os.environ.get("MODELO_IMAGEM_PATH") or str(Path(__file__).resolve().with_name("best.pt"))
             try:
                 from ultralytics import YOLO
                 _modelo_imagem["m"] = YOLO(caminho)
