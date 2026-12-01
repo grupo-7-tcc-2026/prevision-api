@@ -1,4 +1,6 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from PIL import Image, UnidentifiedImageError
+from ultralytics import YOLO
 import joblib
 import numpy as np
 import pandas as pd
@@ -78,13 +80,16 @@ except Exception as e:
 # CSV de bueiros fica no S3. Configuracao (.env):
 #   S3_BUCKET, S3_KEY, ARQUIVO_SAIDA     (S3_BUCKET e S3_KEY obrigatorios;
 #                                         ARQUIVO_SAIDA = onde salvar o CSV baixado)
-#   AWS_REGION (padrao us-east-1), S3_ENDPOINT_URL (opcionais)
-#   Conta estudante (AWS Academy / Learner Lab): credenciais TEMPORARIAS
-#   AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY + AWS_SESSION_TOKEN
-#   (mudam a cada sessao; na EC2 do Lab pode omitir: usa o LabRole)
-#   BUEIROS_CACHE_TTL_SECONDS            (opcional, padrao 3600)
-BUEIROS_CACHE_TTL_S = int(os.environ.get("BUEIROS_CACHE_TTL_SECONDS", "3600"))
+BUEIROS_CACHE_TTL_S = 3600  # segundos que o CSV fica em memoria antes de baixar de novo
 RAIO_BUSCA_M = 350
+# Modelo de imagem (YOLO, deteccao). Configuracao opcional no .env:
+#   MODELO_IMAGEM_PATH (padrao best.pt), IMAGEM_CONF (confianca minima, padrao 0.25)
+#   IMAGEM_CLASSES_ALAGAMENTO: nomes das classes que significam alagamento, separados
+#     por virgula (ver YOLO("best.pt").names). Se vazio, vale qualquer classe cujo nome
+#     contenha alag/flood/agua/water/enchente/inunda.
+#   IMAGEM_LIMIAR_ALAGAMENTO: probabilidade minima para "alagamento": true (padrao 0.5)
+MAX_IMAGEM_BYTES = 5 * 1024 * 1024
+IMAGEM_MAX_DETECCOES = 50
 CAPACIDADE_MAX_VALIDA = 1000.0  # m3/s - acima disso o valor do CSV e considerado erro de digitacao/unidade
 
 
@@ -97,18 +102,6 @@ class BueirosIndisponivelError(Exception):
     """Nao foi possivel obter o CSV de bueiros (config ausente ou falha no S3)."""
 
 
-_DICAS_S3 = {
-    "ExpiredToken": "credenciais temporarias expiraram: copie as novas do Learner Lab para o .env",
-    "ExpiredTokenException": "credenciais temporarias expiraram: copie as novas do Learner Lab para o .env",
-    "InvalidAccessKeyId": "AWS_ACCESS_KEY_ID invalido/desatualizado (sessao do Lab mudou?)",
-    "InvalidToken": "AWS_SESSION_TOKEN invalido/ausente no .env",
-    "SignatureDoesNotMatch": "AWS_SECRET_ACCESS_KEY incorreto",
-    "AccessDenied": "sem permissao s3:GetObject nesse bucket/arquivo",
-    "NoSuchBucket": "bucket nao existe (confira S3_BUCKET e a regiao)",
-    "NoSuchKey": "arquivo nao existe (confira S3_KEY)",
-    "NoCredentialsError": "nenhuma credencial encontrada (.env vazio e sem LabRole)",
-}
-
 
 def _ler_csv_s3() -> pd.DataFrame:
     """Baixa o CSV do S3 para ARQUIVO_SAIDA (download_file) e le o arquivo salvo."""
@@ -119,23 +112,18 @@ def _ler_csv_s3() -> pd.DataFrame:
         logger.error("S3_BUCKET / S3_KEY nao configurados no .env")
         raise BueirosIndisponivelError("S3 nao configurado")
     try:
-        # Credenciais do Learner Lab mudam a cada sessao: relê o .env (sobrescrevendo
-        # o que ja estava em memoria) para pegar chaves novas SEM reiniciar a API.
+        # Relê o .env a cada download (sobrescrevendo o que ja estava em memoria), assim
+        # S3_BUCKET/S3_KEY/ARQUIVO_SAIDA e qualquer credencial nova valem SEM reiniciar a API.
         load_dotenv(Path(__file__).with_name(".env"), override=True)
         import boto3  # import tardio: so exigido quando o endpoint e usado
-        s3 = boto3.client(
-            "s3",
-            region_name=os.environ.get("AWS_REGION") or "us-east-1",
-            endpoint_url=os.environ.get("S3_ENDPOINT_URL") or None,
-        )
+        s3 = boto3.client("s3")
         saida.parent.mkdir(parents=True, exist_ok=True)
         tmp = saida.with_name(saida.name + ".tmp")   # evita deixar arquivo pela metade
         s3.download_file(bucket, key, str(tmp))
         os.replace(tmp, saida)
     except Exception as e:
         codigo = getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
-        logger.error("Falha ao baixar s3://%s/%s [%s] %s", bucket, key, codigo,
-                     _DICAS_S3.get(codigo, ""), exc_info=True)
+        logger.error("Falha ao baixar s3://%s/%s [%s] %s", bucket, key, codigo, exc_info=True)
         if not saida.exists():
             raise BueirosIndisponivelError(codigo) from e
         logger.warning("Usando copia local anterior: %s", saida)
@@ -242,12 +230,7 @@ def _com_s3(fn, *args):
         raise HTTPException(503, "Base de bueiros indisponivel no momento.")
 
 
-@app.get("/status-alagamento")
-def status_alagamento(
-    lat: float | None = None,
-    long: float | None = None,
-    rua: str | None = None,
-):
+def _calcular_status(lat: float | None, long: float | None, rua: str | None) -> dict:
     """
     Informe OU (lat e long) OU rua.
       - lat/long: considera os bueiros a ate 350 m do ponto.
@@ -326,6 +309,142 @@ def status_alagamento(
             for r in bueiros.head(100).itertuples()
         ],
     }
+
+
+class ModeloImagemIndisponivelError(Exception):
+    """best.pt ou ultralytics nao puderam ser carregados."""
+
+
+_modelo_imagem = {"m": None}
+_lock_imagem = threading.Lock()
+
+
+def _obter_modelo_imagem():
+    """Carrega o YOLO sob demanda (a API sobe mesmo sem best.pt/ultralytics)."""
+    with _lock_imagem:
+        if _modelo_imagem["m"] is None:
+            caminho = os.environ.get("MODELO_IMAGEM_PATH") or "best.pt"
+            try:
+                _modelo_imagem["m"] = YOLO(caminho)
+            except Exception as e:
+                logger.exception("Falha ao carregar o modelo de imagem (%s)", caminho)
+                raise ModeloImagemIndisponivelError(type(e).__name__) from e
+        return _modelo_imagem["m"]
+
+
+def _ler_imagem_upload(arquivo: UploadFile) -> Image.Image:
+    """Valida (tamanho, formato, integridade) e devolve a imagem em RGB."""
+    msg = "Envie uma imagem JPEG, PNG ou WebP valida de ate 5 MB."
+    dados = arquivo.file.read(MAX_IMAGEM_BYTES + 1)
+    if not dados or len(dados) > MAX_IMAGEM_BYTES:
+        raise HTTPException(422, msg)
+    try:
+        with Image.open(io.BytesIO(dados)) as im:
+            formato = im.format
+            im.verify()
+        if formato not in ("JPEG", "PNG", "WEBP"):
+            raise ValueError("formato nao suportado")
+        with Image.open(io.BytesIO(dados)) as im:   # verify() invalida o objeto: reabre
+            return im.convert("RGB")
+    except (ValueError, UnidentifiedImageError, OSError, Image.DecompressionBombError):
+        raise HTTPException(422, msg)
+
+
+_TERMOS_ALAGAMENTO = ("alag", "flood", "agua", "water", "enchente", "inunda")
+
+
+def _eh_classe_alagamento(nome: str) -> bool:
+    n = _normalizar(nome)
+    configuradas = {_normalizar(c) for c in os.environ.get("IMAGEM_CLASSES_ALAGAMENTO", "").split(",") if c.strip()}
+    if configuradas:
+        return n in configuradas
+    return any(t in n for t in _TERMOS_ALAGAMENTO)
+
+
+def _metricas_modelo_imagem(modelo):
+    """Precisao/recall/mAP de validacao gravados no best.pt pelo treino (se existirem)."""
+    try:
+        tm = (getattr(modelo, "ckpt", None) or {}).get("train_metrics") or {}
+        mapa = {"precisao": "metrics/precision(B)", "recall": "metrics/recall(B)",
+                "mAP50": "metrics/mAP50(B)", "mAP50_95": "metrics/mAP50-95(B)"}
+        out = {k: round(float(tm[v]), 4) for k, v in mapa.items() if v in tm}
+        return out or None
+    except Exception:
+        return None
+
+
+def _analisar_imagem(img: Image.Image) -> dict:
+    """Roda o YOLO (deteccao) e devolve um resumo serializavel."""
+    try:
+        modelo = _obter_modelo_imagem()
+        conf_min = float(os.environ.get("IMAGEM_CONF") or 0.25)
+        with _lock_imagem:  # inferencia do ultralytics nao e garantidamente thread-safe
+            resultado = modelo.predict(img, conf=conf_min, verbose=False)[0]
+    except ModeloImagemIndisponivelError:
+        return {"disponivel": False, "erro": "Modelo de imagem indisponivel."}
+    except Exception:
+        logger.exception("Falha na inferencia do modelo de imagem")
+        return {"disponivel": False, "erro": "Falha ao analisar a imagem."}
+
+    nomes = resultado.names
+    caixas = resultado.boxes
+    deteccoes = []
+    if caixas is not None and len(caixas):
+        for c, p, xyxy in zip(caixas.cls.tolist(), caixas.conf.tolist(), caixas.xyxy.tolist()):
+            deteccoes.append({
+                "classe": str(nomes[int(c)]),
+                "confianca": round(float(p), 4),
+                "alagamento": _eh_classe_alagamento(str(nomes[int(c)])),
+                "caixa": dict(zip(("x1", "y1", "x2", "y2"), (round(float(v), 1) for v in xyxy))),
+            })
+    deteccoes.sort(key=lambda d: d["confianca"], reverse=True)
+    contagem: dict = {}
+    for d in deteccoes:
+        contagem[d["classe"]] = contagem.get(d["classe"], 0) + 1
+    confs_alag = [d["confianca"] for d in deteccoes if d["alagamento"]]
+    prob = max(confs_alag) if confs_alag else 0.0
+    limiar = float(os.environ.get("IMAGEM_LIMIAR_ALAGAMENTO") or 0.5)
+    return {
+        "disponivel": True,
+        # maior confianca entre as deteccoes de alagamento (0.0 se nao detectou nenhuma)
+        "probabilidade_alagamento": prob,
+        "alagamento": prob >= limiar,
+        # taxa de acerto: media da confianca das deteccoes de alagamento (None se nao houve)
+        "assertividade": round(sum(confs_alag) / len(confs_alag), 4) if confs_alag else None,
+        # precisao/recall/mAP do treino, se o best.pt trouxer essas metricas
+        "metricas_modelo": _metricas_modelo_imagem(modelo),
+        "confianca_minima": conf_min,
+        "imagem": {"largura": img.width, "altura": img.height},
+        "total_deteccoes": len(deteccoes),
+        "contagem_por_classe": contagem,
+        "deteccoes": deteccoes[:IMAGEM_MAX_DETECCOES],
+    }
+
+
+@app.get("/status-alagamento")
+def status_alagamento(
+    lat: float | None = None,
+    long: float | None = None,
+    rua: str | None = None,
+):
+    """Sem imagem: informe OU (lat e long) OU rua."""
+    return _calcular_status(lat, long, rua)
+
+
+@app.post("/status-alagamento")
+def status_alagamento_com_imagem(
+    lat: float | None = Form(default=None),
+    long: float | None = Form(default=None),
+    rua: str | None = Form(default=None),
+    imagem: UploadFile | None = File(default=None),
+):
+    """Igual ao GET (multipart/form-data) + imagem opcional analisada pelo best.pt.
+    A analise da imagem vem em 'analise_imagem' e NAO altera o status da chuva."""
+    img = _ler_imagem_upload(imagem) if imagem is not None and imagem.filename else None
+    resultado = _calcular_status(lat, long, rua)
+    if img is not None:
+        resultado["analise_imagem"] = _analisar_imagem(img)
+    return resultado
 
 
 @app.get("/distritos")
