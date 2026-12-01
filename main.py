@@ -515,6 +515,3 @@ def prever_risco(dados: dict):
     risco = "Sem risco de Alagamento" if prob < 0.49 else ("Baixo" if prob < 0.5 else ("Médio" if prob < 0.7 else "Alto"))
     return {"probabilidade": float(prob), "nivel_risco": risco}
     
-@app.get("/prever-img")
-def prever_img():
-    return None
