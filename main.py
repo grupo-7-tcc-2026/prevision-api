@@ -75,40 +75,74 @@ except Exception as e:
     print(f"Erro fatal ao carregar o modelo de escoamento: {e}")
     sys.exit(1)
 
-
 # CSV de bueiros fica no S3. Configuracao (.env):
-#   S3_BUCKET, S3_BUEIROS_KEY            (obrigatorios)
-#   AWS_REGION, S3_ENDPOINT_URL          (opcionais)
-#   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (opcionais se houver IAM Role)
+#   S3_BUCKET, S3_KEY, ARQUIVO_SAIDA     (S3_BUCKET e S3_KEY obrigatorios;
+#                                         ARQUIVO_SAIDA = onde salvar o CSV baixado)
+#   AWS_REGION (padrao us-east-1), S3_ENDPOINT_URL (opcionais)
+#   Conta estudante (AWS Academy / Learner Lab): credenciais TEMPORARIAS
+#   AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY + AWS_SESSION_TOKEN
+#   (mudam a cada sessao; na EC2 do Lab pode omitir: usa o LabRole)
 #   BUEIROS_CACHE_TTL_SECONDS            (opcional, padrao 3600)
 BUEIROS_CACHE_TTL_S = int(os.environ.get("BUEIROS_CACHE_TTL_SECONDS", "3600"))
 RAIO_BUSCA_M = 350
 CAPACIDADE_MAX_VALIDA = 1000.0  # m3/s - acima disso o valor do CSV e considerado erro de digitacao/unidade
 
+
 def _normalizar(texto: str) -> str:
     texto = unicodedata.normalize("NFKD", str(texto)).encode("ascii", "ignore").decode()
     return " ".join(texto.lower().split())
 
+
 class BueirosIndisponivelError(Exception):
     """Nao foi possivel obter o CSV de bueiros (config ausente ou falha no S3)."""
 
+
+_DICAS_S3 = {
+    "ExpiredToken": "credenciais temporarias expiraram: copie as novas do Learner Lab para o .env",
+    "ExpiredTokenException": "credenciais temporarias expiraram: copie as novas do Learner Lab para o .env",
+    "InvalidAccessKeyId": "AWS_ACCESS_KEY_ID invalido/desatualizado (sessao do Lab mudou?)",
+    "InvalidToken": "AWS_SESSION_TOKEN invalido/ausente no .env",
+    "SignatureDoesNotMatch": "AWS_SECRET_ACCESS_KEY incorreto",
+    "AccessDenied": "sem permissao s3:GetObject nesse bucket/arquivo",
+    "NoSuchBucket": "bucket nao existe (confira S3_BUCKET e a regiao)",
+    "NoSuchKey": "arquivo nao existe (confira S3_KEY)",
+    "NoCredentialsError": "nenhuma credencial encontrada (.env vazio e sem LabRole)",
+}
+
+
 def _ler_csv_s3() -> pd.DataFrame:
+    """Baixa o CSV do S3 para ARQUIVO_SAIDA (download_file) e le o arquivo salvo."""
     bucket = os.environ.get("S3_BUCKET")
-    key = os.environ.get("S3_BUEIROS_KEY")
+    key = os.environ.get("S3_KEY")
+    saida = Path(os.environ.get("ARQUIVO_SAIDA") or "bueiros_georreferenciados.csv")
     if not bucket or not key:
-        logger.error("S3_BUCKET / S3_BUEIROS_KEY nao configurados no .env")
+        logger.error("S3_BUCKET / S3_KEY nao configurados no .env")
         raise BueirosIndisponivelError("S3 nao configurado")
     try:
+        # Credenciais do Learner Lab mudam a cada sessao: relê o .env (sobrescrevendo
+        # o que ja estava em memoria) para pegar chaves novas SEM reiniciar a API.
+        load_dotenv(Path(__file__).with_name(".env"), override=True)
         import boto3  # import tardio: so exigido quando o endpoint e usado
-        client = boto3.client(
+        s3 = boto3.client(
             "s3",
-            region_name=os.environ.get("AWS_REGION") or None,
+            region_name=os.environ.get("AWS_REGION") or "us-east-1",
             endpoint_url=os.environ.get("S3_ENDPOINT_URL") or None,
         )
-        corpo = client.get_object(Bucket=bucket, Key=key)["Body"].read()
-        return pd.read_csv(io.BytesIO(corpo), encoding="utf-8-sig")
+        saida.parent.mkdir(parents=True, exist_ok=True)
+        tmp = saida.with_name(saida.name + ".tmp")   # evita deixar arquivo pela metade
+        s3.download_file(bucket, key, str(tmp))
+        os.replace(tmp, saida)
     except Exception as e:
-        logger.exception("Falha ao ler s3://%s/%s", bucket, key)
+        codigo = getattr(e, "response", {}).get("Error", {}).get("Code", type(e).__name__)
+        logger.error("Falha ao baixar s3://%s/%s [%s] %s", bucket, key, codigo,
+                     _DICAS_S3.get(codigo, ""), exc_info=True)
+        if not saida.exists():
+            raise BueirosIndisponivelError(codigo) from e
+        logger.warning("Usando copia local anterior: %s", saida)
+    try:
+        return pd.read_csv(saida, encoding="utf-8-sig")
+    except Exception as e:
+        logger.exception("Falha ao ler %s", saida)
         raise BueirosIndisponivelError(type(e).__name__) from e
 
 
