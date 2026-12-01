@@ -1,8 +1,13 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 import joblib
+import numpy as np
 import pandas as pd
+import requests
 import sys
 import os
+import unicodedata
+from functools import lru_cache
+from zoneinfo import ZoneInfo
 from datetime import date, timedelta, datetime
 from service.meteo_service import MeteoService
 from fastapi.middleware.cors import CORSMiddleware
@@ -39,6 +44,193 @@ try:
 except Exception as e:
     print(f"Erro fatal ao carregar o modelo: {e}")
     sys.exit(1) # Fecha o programa se o modelo não carregar
+
+def _carregar_modelo_escoamento(caminho: str = 'modelo_capacidade_escoamento.pkl'):
+    try:
+        return joblib.load(caminho)
+    except ModuleNotFoundError as e:
+        # O pickle foi salvo referenciando o modulo '_loss' de forma direta
+        # (HistGradientBoosting/GradientBoosting do scikit-learn). Aponta para o
+        # modulo interno equivalente e tenta de novo.
+        if e.name != '_loss':
+            raise
+        import sklearn._loss._loss as _loss_mod
+        sys.modules['_loss'] = _loss_mod
+        return joblib.load(caminho)
+
+try:
+    _bundle_escoamento = _carregar_modelo_escoamento()
+    modelo_escoamento = _bundle_escoamento['modelo']
+    VARIAVEIS_ESCOAMENTO = _bundle_escoamento['variaveis']  # ['precipitacao_mm', 'capacidade_escoamento_m3_s']
+    print("Modelo de capacidade de escoamento carregado com sucesso!")
+except Exception as e:
+    print(f"Erro fatal ao carregar o modelo de escoamento: {e}")
+    sys.exit(1)
+
+BUEIROS_CSV = os.environ.get("BUEIROS_CSV", "data/bueiros_georreferenciados.csv")
+RAIO_BUSCA_M = 350
+CAPACIDADE_MAX_VALIDA = 1000.0  # m3/s - acima disso o valor do CSV e considerado erro de digitacao/unidade
+
+
+def _normalizar(texto: str) -> str:
+    texto = unicodedata.normalize("NFKD", str(texto)).encode("ascii", "ignore").decode()
+    return " ".join(texto.lower().split())
+
+
+@lru_cache(maxsize=1)
+def _carregar_bueiros() -> pd.DataFrame:
+    df = pd.read_csv(BUEIROS_CSV, encoding="utf-8-sig")
+    df = df.rename(columns={
+        "Latitude-montante": "lat_montante", "Longitude-montante": "lon_montante",
+        "Latitude-jusante": "lat_jusante", "Longitude-jusante": "lon_jusante",
+    })
+    # O CSV tem coordenadas e capacidades invalidas (ex.: lat 24.8, -22628830, NaN):
+    # descarta o que nao serve para a busca / para o modelo.
+    lat_ok = df["lat_montante"].between(-35, 6)      # limites aproximados do Brasil
+    lon_ok = df["lon_montante"].between(-75, -30)
+    cap_ok = df["capacidade_escoamento_m3_s"].between(0, CAPACIDADE_MAX_VALIDA, inclusive="neither")
+    df = df[lat_ok & lon_ok & cap_ok].copy()
+    # Jusante invalida -> usa apenas o ponto de montante
+    jus_ok = df["lat_jusante"].between(-35, 6) & df["lon_jusante"].between(-75, -30)
+    df.loc[~jus_ok, ["lat_jusante", "lon_jusante"]] = np.nan
+    df["via_norm"] = df["via_bueiro"].fillna("").map(_normalizar)
+    return df.reset_index(drop=True)
+
+
+def _haversine_m(lat1, lon1, lat2, lon2):
+    """Distancia em metros (vetorizada)."""
+    r = 6371000.0
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    dphi = p2 - p1
+    dlmb = np.radians(lon2) - np.radians(lon1)
+    a = np.sin(dphi / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(dlmb / 2) ** 2
+    return 2 * r * np.arcsin(np.sqrt(a))
+
+
+def _buscar_bueiros_por_coordenada(lat: float, lon: float, raio_m: float = RAIO_BUSCA_M) -> pd.DataFrame:
+    df = _carregar_bueiros()
+    d_mont = _haversine_m(lat, lon, df["lat_montante"].to_numpy(), df["lon_montante"].to_numpy())
+    d_jus = _haversine_m(lat, lon, df["lat_jusante"].to_numpy(), df["lon_jusante"].to_numpy())
+    dist = np.fmin(d_mont, d_jus)  # fmin ignora NaN (jusante ausente)
+    achados = df[dist <= raio_m].copy()
+    achados["distancia_m"] = dist[dist <= raio_m]
+    return achados.sort_values("distancia_m")
+
+
+def _buscar_bueiros_por_rua(rua: str) -> pd.DataFrame:
+    df = _carregar_bueiros()
+    alvo = _normalizar(rua)
+    if not alvo:
+        return df.iloc[0:0]
+    exato = df[df["via_norm"] == alvo]
+    return exato if not exato.empty else df[df["via_norm"].str.contains(alvo, regex=False)]
+
+
+def _chuva_ultimas_3h(lat: float, lon: float) -> float:
+    """Soma (mm) da precipitacao das ultimas 3 horas no Open-Meteo."""
+    resp = requests.get(
+        "https://api.open-meteo.com/v1/forecast",
+        params={
+            "latitude": lat, "longitude": lon,
+            "hourly": "precipitation",
+            "past_days": 1, "forecast_days": 1,
+            "timezone": "America/Sao_Paulo",
+        },
+        timeout=15,
+    )
+    resp.raise_for_status()
+    hourly = resp.json()["hourly"]
+    agora = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%Y-%m-%dT%H:00")
+    i = hourly["time"].index(agora)
+    janela = hourly["precipitation"][max(0, i - 2): i + 1]  # hora atual + 2 anteriores
+    return float(sum(v or 0.0 for v in janela))
+
+
+@app.get("/status-alagamento")
+def status_alagamento(
+    lat: float | None = None,
+    long: float | None = None,
+    rua: str | None = None,
+):
+    """
+    Informe OU (lat e long) OU rua.
+      - lat/long: considera os bueiros a ate 350 m do ponto.
+      - rua: considera todos os bueiros cadastrados naquela via.
+    """
+    por_coord = lat is not None or long is not None
+    if por_coord and rua:
+        raise HTTPException(400, "Informe lat/long OU rua, nao os dois.")
+    if por_coord:
+        if lat is None or long is None:
+            raise HTTPException(400, "Informe lat e long juntos.")
+        if not (-90 <= lat <= 90 and -180 <= long <= 180):
+            raise HTTPException(400, "Coordenadas invalidas.")
+        bueiros = _buscar_bueiros_por_coordenada(lat, long)
+        lat_ref, lon_ref = lat, long
+        criterio = {"tipo": "coordenada", "lat": lat, "long": long, "raio_m": RAIO_BUSCA_M}
+    elif rua:
+        bueiros = _buscar_bueiros_por_rua(rua)
+        criterio = {"tipo": "rua", "rua": rua}
+        if not bueiros.empty:
+            # ponto de referencia para a chuva: mediana dos bueiros da via
+            lat_ref = float(bueiros["lat_montante"].median())
+            lon_ref = float(bueiros["lon_montante"].median())
+    else:
+        raise HTTPException(400, "Informe lat e long OU rua.")
+
+    if bueiros.empty:
+        raise HTTPException(404, "Nenhum bueiro encontrado para o criterio informado.")
+
+    try:
+        chuva_3h = _chuva_ultimas_3h(lat_ref, lon_ref)
+    except Exception as e:
+        raise HTTPException(502, f"Falha ao consultar o Open-Meteo: {e}")
+
+    # Predicao por bueiro (precipitacao x capacidade de escoamento)
+    X = pd.DataFrame({
+        VARIAVEIS_ESCOAMENTO[0]: chuva_3h,
+        VARIAVEIS_ESCOAMENTO[1]: bueiros["capacidade_escoamento_m3_s"].to_numpy(),
+    })[VARIAVEIS_ESCOAMENTO]
+    probs = modelo_escoamento.predict_proba(X)
+    classes = [str(c) for c in modelo_escoamento.classes_]
+
+    # Media das probabilidades de todos os bueiros considerados
+    prob_media = dict(zip(classes, probs.mean(axis=0)))
+
+    # "Pos-alagamento" (se existir no modelo) e tratado como Alagamento
+    pos = [c for c in prob_media if _normalizar(c).replace("-", " ").startswith("pos")]
+    for c in pos:
+        prob_media["Alagamento"] = prob_media.get("Alagamento", 0.0) + prob_media.pop(c)
+
+    status = max(prob_media, key=prob_media.get)
+    cap = bueiros["capacidade_escoamento_m3_s"]
+
+    return {
+        "data_hora_consulta": datetime.now(ZoneInfo("America/Sao_Paulo")),
+        "criterio_busca": criterio,
+        "chuva_ultimas_3h_mm": chuva_3h,
+        "qtd_bueiros": int(len(bueiros)),
+        "capacidade_escoamento_m3_s": {
+            "min": float(cap.min()), "media": float(cap.mean()), "max": float(cap.max()),
+        },
+        "status": status,
+        "alagamento": status == "Alagamento",
+        "probabilidades": {k: float(v) for k, v in prob_media.items()},
+        # Confianca do modelo na classe escolhida
+        "assertividade": float(prob_media[status]),
+        # So existe se foi salva no .pkl (chave 'acuracia'); hoje o arquivo nao traz essa metrica
+        "acuracia_modelo": _bundle_escoamento.get("acuracia"),
+        "bueiros": [
+            {
+                "id_bueiro": int(r.id_bueiro),
+                "via": r.via_bueiro if isinstance(r.via_bueiro, str) else None,
+                "capacidade_escoamento_m3_s": float(r.capacidade_escoamento_m3_s),
+                **({"distancia_m": round(float(r.distancia_m), 1)} if "distancia_m" in bueiros else {}),
+            }
+            for r in bueiros.head(100).itertuples()
+        ],
+    }
+
 
 @app.get("/distritos")
 def get_distritos():
@@ -107,3 +299,5 @@ def prever_risco(dados: dict):
     # Lógica de risco que discutimos
     risco = "Sem risco de Alagamento" if prob < 0.49 else ("Baixo" if prob < 0.5 else ("Médio" if prob < 0.7 else "Alto"))
     return {"probabilidade": float(prob), "nivel_risco": risco}
+
+
