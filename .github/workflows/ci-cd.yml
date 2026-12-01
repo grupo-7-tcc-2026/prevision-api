@@ -109,6 +109,19 @@ jobs:
       - name: Checkout do repositorio
         uses: actions/checkout@v4
 
+      - name: Validar variaveis de S3
+        env:
+          S3_BUCKET: ${{ vars.S3_BUCKET }}
+          S3_KEY: ${{ vars.S3_KEY }}
+          ARQUIVO_SAIDA: ${{ vars.ARQUIVO_SAIDA }}
+        run: |
+          for name in S3_BUCKET S3_KEY ARQUIVO_SAIDA; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Configure a variavel $name em Settings > Secrets and variables > Actions > Variables."
+              exit 1
+            fi
+          done
+
       - name: Copiar arquivos para a EC2
         uses: appleboy/scp-action@v0.1.7
         with:
@@ -120,10 +133,15 @@ jobs:
 
       - name: Criar ambiente, instalar dependencias e reiniciar
         uses: appleboy/ssh-action@v1.0.3
+        env:
+          S3_BUCKET: ${{ vars.S3_BUCKET }}
+          S3_KEY: ${{ vars.S3_KEY }}
+          ARQUIVO_SAIDA: ${{ vars.ARQUIVO_SAIDA }}
         with:
           host: ${{ secrets.EC2_API_HOST }}
           username: ubuntu
           key: ${{ secrets.EC2_SSH_KEY }}
+          envs: S3_BUCKET,S3_KEY,ARQUIVO_SAIDA
           script: |
             set -euxo pipefail
 
@@ -166,6 +184,17 @@ jobs:
             fi
 
             pip install -r requirements-auth.txt
+
+            umask 077
+            touch .env
+            chmod 600 .env
+            python - <<'PY'
+            import os
+            from dotenv import set_key
+
+            for name in ("S3_BUCKET", "S3_KEY", "ARQUIVO_SAIDA"):
+                set_key(".env", name, os.environ[name])
+            PY
 
             sudo systemctl restart prevision-api
 
