@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import requests
 import sys
+from zoneinfo import ZoneInfo
 import os
 import unicodedata
 from functools import lru_cache
@@ -278,7 +279,7 @@ def prever_distrito(distrito: str):
 
     return {
     "data": data_atual,
-    "data_hora_captura": datetime.now(),
+    "data_hora_captura": datetime.now(ZoneInfo("America/Sao_Paulo")),
     "clima_atual": clima_atual,
     "probabilidade_dia": float(risco_dia),
     "nivel_risco": "Sem risco de Alagamento" if risco_dia < 0.49 else ("Baixo" if risco_dia < 0.5 else ("Médio" if risco_dia < 0.7 else "Alto")),
@@ -299,5 +300,8 @@ def prever_risco(dados: dict):
     # Lógica de risco que discutimos
     risco = "Sem risco de Alagamento" if prob < 0.49 else ("Baixo" if prob < 0.5 else ("Médio" if prob < 0.7 else "Alto"))
     return {"probabilidade": float(prob), "nivel_risco": risco}
-
-
+    
+@app.get("/prever-img")
+def prever_img():
+    return None
+    
