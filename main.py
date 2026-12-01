@@ -3,16 +3,23 @@ import joblib
 import numpy as np
 import pandas as pd
 import requests
+import io
+import logging
 import sys
-from zoneinfo import ZoneInfo
+import threading
+import time
+from pathlib import Path
 import os
 import unicodedata
-from functools import lru_cache
 from zoneinfo import ZoneInfo
 from datetime import date, timedelta, datetime
 from service.meteo_service import MeteoService
 from fastapi.middleware.cors import CORSMiddleware
 from accounts import database, router as accounts_router
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).with_name(".env"))
+logger = logging.getLogger(__name__)
 
 app = FastAPI()
 app.include_router(accounts_router)
@@ -68,19 +75,44 @@ except Exception as e:
     print(f"Erro fatal ao carregar o modelo de escoamento: {e}")
     sys.exit(1)
 
-BUEIROS_CSV = os.environ.get("BUEIROS_CSV", "data/bueiros_georreferenciados.csv")
+
+# CSV de bueiros fica no S3. Configuracao (.env):
+#   S3_BUCKET, S3_BUEIROS_KEY            (obrigatorios)
+#   AWS_REGION, S3_ENDPOINT_URL          (opcionais)
+#   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (opcionais se houver IAM Role)
+#   BUEIROS_CACHE_TTL_SECONDS            (opcional, padrao 3600)
+BUEIROS_CACHE_TTL_S = int(os.environ.get("BUEIROS_CACHE_TTL_SECONDS", "3600"))
 RAIO_BUSCA_M = 350
 CAPACIDADE_MAX_VALIDA = 1000.0  # m3/s - acima disso o valor do CSV e considerado erro de digitacao/unidade
-
 
 def _normalizar(texto: str) -> str:
     texto = unicodedata.normalize("NFKD", str(texto)).encode("ascii", "ignore").decode()
     return " ".join(texto.lower().split())
 
+class BueirosIndisponivelError(Exception):
+    """Nao foi possivel obter o CSV de bueiros (config ausente ou falha no S3)."""
 
-@lru_cache(maxsize=1)
-def _carregar_bueiros() -> pd.DataFrame:
-    df = pd.read_csv(BUEIROS_CSV, encoding="utf-8-sig")
+def _ler_csv_s3() -> pd.DataFrame:
+    bucket = os.environ.get("S3_BUCKET")
+    key = os.environ.get("S3_BUEIROS_KEY")
+    if not bucket or not key:
+        logger.error("S3_BUCKET / S3_BUEIROS_KEY nao configurados no .env")
+        raise BueirosIndisponivelError("S3 nao configurado")
+    try:
+        import boto3  # import tardio: so exigido quando o endpoint e usado
+        client = boto3.client(
+            "s3",
+            region_name=os.environ.get("AWS_REGION") or None,
+            endpoint_url=os.environ.get("S3_ENDPOINT_URL") or None,
+        )
+        corpo = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        return pd.read_csv(io.BytesIO(corpo), encoding="utf-8-sig")
+    except Exception as e:
+        logger.exception("Falha ao ler s3://%s/%s", bucket, key)
+        raise BueirosIndisponivelError(type(e).__name__) from e
+
+
+def _tratar_bueiros(df: pd.DataFrame) -> pd.DataFrame:
     df = df.rename(columns={
         "Latitude-montante": "lat_montante", "Longitude-montante": "lon_montante",
         "Latitude-jusante": "lat_jusante", "Longitude-jusante": "lon_jusante",
@@ -96,6 +128,28 @@ def _carregar_bueiros() -> pd.DataFrame:
     df.loc[~jus_ok, ["lat_jusante", "lon_jusante"]] = np.nan
     df["via_norm"] = df["via_bueiro"].fillna("").map(_normalizar)
     return df.reset_index(drop=True)
+
+
+_bueiros_cache = {"df": None, "ts": 0.0}
+_bueiros_lock = threading.Lock()
+
+
+def _carregar_bueiros() -> pd.DataFrame:
+    """Le o CSV do S3 e guarda em memoria por BUEIROS_CACHE_TTL_S segundos.
+    Se a releitura falhar e houver cache antigo, continua servindo o antigo."""
+    with _bueiros_lock:
+        df = _bueiros_cache["df"]
+        if df is not None and time.monotonic() - _bueiros_cache["ts"] < BUEIROS_CACHE_TTL_S:
+            return df
+        try:
+            novo = _tratar_bueiros(_ler_csv_s3())
+        except BueirosIndisponivelError:
+            if df is not None:
+                logger.warning("Releitura do S3 falhou; usando cache anterior")
+                return df
+            raise
+        _bueiros_cache.update(df=novo, ts=time.monotonic())
+        return novo
 
 
 def _haversine_m(lat1, lon1, lat2, lon2):
@@ -147,6 +201,13 @@ def _chuva_ultimas_3h(lat: float, lon: float) -> float:
     return float(sum(v or 0.0 for v in janela))
 
 
+def _com_s3(fn, *args):
+    try:
+        return fn(*args)
+    except BueirosIndisponivelError:
+        raise HTTPException(503, "Base de bueiros indisponivel no momento.")
+
+
 @app.get("/status-alagamento")
 def status_alagamento(
     lat: float | None = None,
@@ -166,11 +227,11 @@ def status_alagamento(
             raise HTTPException(400, "Informe lat e long juntos.")
         if not (-90 <= lat <= 90 and -180 <= long <= 180):
             raise HTTPException(400, "Coordenadas invalidas.")
-        bueiros = _buscar_bueiros_por_coordenada(lat, long)
+        bueiros = _com_s3(_buscar_bueiros_por_coordenada, lat, long)
         lat_ref, lon_ref = lat, long
         criterio = {"tipo": "coordenada", "lat": lat, "long": long, "raio_m": RAIO_BUSCA_M}
     elif rua:
-        bueiros = _buscar_bueiros_por_rua(rua)
+        bueiros = _com_s3(_buscar_bueiros_por_rua, rua)
         criterio = {"tipo": "rua", "rua": rua}
         if not bueiros.empty:
             # ponto de referencia para a chuva: mediana dos bueiros da via
@@ -304,4 +365,3 @@ def prever_risco(dados: dict):
 @app.get("/prever-img")
 def prever_img():
     return None
-    
