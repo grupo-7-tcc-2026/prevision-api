@@ -3,20 +3,21 @@ import binascii
 import hashlib
 import hmac
 import io
+import json
 import logging
 import os
 import secrets
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Any
 
 import mysql.connector
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from mysql.connector import IntegrityError
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 load_dotenv(Path(__file__).with_name(".env"))
 router = APIRouter()
@@ -78,10 +79,28 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class FloodStatusResult(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    data_hora_consulta: str
+    criterio_busca: dict[str, Any] | None
+    chuva_ultimas_3h_mm: float | None
+    qtd_bueiros: int | None
+    capacidade_escoamento_m3_s: dict[str, float] | None
+    status: str | None
+    alagamento: bool | None
+    probabilidades: dict[str, Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]] | None
+    assertividade: float | None
+    acuracia_modelo: float | None
+    bueiros: list[dict[str, Any]] | None
+    analise_imagem: dict[str, Any] | None = None
+    aviso_lixo: str | None = None
+    aviso_localizacao: str | None = None
+
+
 class ReportRequest(BaseModel):
-    region: Literal["Centro", "Norte", "Sul", "Leste", "Oeste"]
-    address: str = Field(min_length=1, max_length=255)
-    image: str = Field(max_length=7_000_000)
+    status_result: FloodStatusResult
+    image: str | None = Field(default=None, max_length=7_000_000)
 
 
 def token_hash(token: str) -> str:
@@ -172,28 +191,45 @@ def logout(authorization: str = Header(), user=Depends(current_user)):
 
 @router.post("/reports", status_code=201)
 def create_report(body: ReportRequest, user=Depends(current_user)):
-    address = body.address.strip()
-    if not address:
-        raise HTTPException(status_code=422, detail="Informe o endereço.")
+    """Guarda a resposta de /status-alagamento e, se enviada, a imagem original em base64."""
+    image_bytes = None
+    image_type = None
+    if body.image is not None:
+        try:
+            image_bytes = base64.b64decode(body.image, validate=True)
+            if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
+                raise ValueError("Invalid image size")
+            with Image.open(io.BytesIO(image_bytes)) as image:
+                image_format = image.format
+                image.verify()
+            if image_format not in ("JPEG", "PNG", "WEBP"):
+                raise ValueError("Invalid image format")
+        except (ValueError, binascii.Error, UnidentifiedImageError, OSError, Image.DecompressionBombError):
+            raise HTTPException(status_code=422, detail="Envie uma imagem JPEG, PNG ou WebP válida de até 5 MB.")
+        image_type = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}[image_format]
+
+    status_snapshot = body.status_result.model_dump(exclude_unset=True)
+    probabilities = body.status_result.probabilidades
+    probability = probabilities.get("Alagamento") if probabilities is not None else None
     try:
-        image_bytes = base64.b64decode(body.image, validate=True)
-        if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
-            raise ValueError("Invalid image size")
-        with Image.open(io.BytesIO(image_bytes)) as image:
-            image_format = image.format
-            image.verify()
-        if image_format not in ("JPEG", "PNG", "WEBP"):
-            raise ValueError("Invalid image format")
-    except (ValueError, binascii.Error, UnidentifiedImageError, OSError, Image.DecompressionBombError):
-        raise HTTPException(status_code=422, detail="Envie uma imagem JPEG, PNG ou WebP válida de até 5 MB.")
-    image_type = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}[image_format]
+        serialized_result = json.dumps(status_snapshot, ensure_ascii=False, allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Resultado de status inválido.") from exc
+
     with database() as connection:
         cursor = connection.cursor()
         try:
             cursor.execute(
-                "INSERT INTO app_reports (user_id, region, address, probability, is_demo, image_type, image_data) "
-                "VALUES (%s, %s, %s, %s, TRUE, %s, %s)",
-                (user["id"], body.region, address, 0.50, image_type, image_bytes),
+                "INSERT INTO app_reports "
+                "(user_id, probability, image_type, image_data, status_result) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (
+                    user["id"],
+                    probability,
+                    image_type,
+                    image_bytes,
+                    serialized_result,
+                ),
             )
             report_id = cursor.lastrowid
             connection.commit()
@@ -208,11 +244,20 @@ def list_reports(user=Depends(current_user)):
         cursor = connection.cursor(dictionary=True)
         try:
             cursor.execute(
-                "SELECT id, region, address, probability, is_demo, created_at FROM app_reports "
+                "SELECT id, region, address, probability, created_at, status_result FROM app_reports "
                 "WHERE user_id = %s ORDER BY created_at DESC, id DESC LIMIT 100",
                 (user["id"],),
             )
-            return cursor.fetchall()
+            reports = cursor.fetchall()
+            for report in reports:
+                status_result = report.get("status_result")
+                if isinstance(status_result, str):
+                    status_result = json.loads(status_result)
+                    report["status_result"] = status_result
+                if isinstance(status_result, dict):
+                    probabilities = status_result.get("probabilidades")
+                    report["probability"] = probabilities.get("Alagamento") if isinstance(probabilities, dict) else None
+            return reports
         finally:
             cursor.close()
 
@@ -227,8 +272,8 @@ def report_image(report_id: int, user=Depends(current_user)):
             report = cursor.fetchone()
         finally:
             cursor.close()
-    if not report:
-        raise HTTPException(status_code=404, detail="Relatório não encontrado.")
+    if not report or report["image_data"] is None:
+        raise HTTPException(status_code=404, detail="Imagem do relatório não encontrada.")
     return Response(content=report["image_data"], media_type=report["image_type"],
                     headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 

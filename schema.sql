@@ -17,12 +17,12 @@ CREATE TABLE IF NOT EXISTS app_sessions (
 CREATE TABLE IF NOT EXISTS app_reports (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     user_id BIGINT UNSIGNED NOT NULL,
-    region VARCHAR(20) NOT NULL,
-    address VARCHAR(255) NOT NULL,
-    probability DECIMAL(5,4) NOT NULL,
-    is_demo BOOLEAN NOT NULL DEFAULT TRUE,
-    image_type VARCHAR(32) NOT NULL,
-    image_data MEDIUMBLOB NOT NULL,
+    region VARCHAR(20) NULL,
+    address VARCHAR(255) NULL,
+    probability DECIMAL(5,4) NULL,
+    image_type VARCHAR(32) NULL,
+    image_data MEDIUMBLOB NULL,
+    status_result JSON NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_app_reports_user_created (user_id, created_at),
     FOREIGN KEY (user_id) REFERENCES app_users(id) ON DELETE CASCADE

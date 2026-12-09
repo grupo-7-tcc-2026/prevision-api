@@ -44,13 +44,32 @@ class MysqlIntegrationTests(unittest.TestCase):
         headers = [{"Authorization": f"Bearer {token}"} for token in tokens]
         image = io.BytesIO()
         Image.new("RGB", (2, 2), "red").save(image, format="PNG")
+        result = {
+            "data_hora_consulta": "2026-12-09T19:25:41.207505-03:00",
+            "criterio_busca": {"tipo": "rua", "rua": "Rua de teste"},
+            "chuva_ultimas_3h_mm": 3.9,
+            "qtd_bueiros": 1,
+            "capacidade_escoamento_m3_s": {"min": 0.61, "media": 0.61, "max": 0.61},
+            "status": "Pré-alagamento",
+            "alagamento": False,
+            "probabilidades": {"Alagamento": 0.35, "Pré-alagamento": 0.41},
+            "assertividade": 0.41,
+            "acuracia_modelo": None,
+            "bueiros": [],
+            "analise_imagem": {"disponivel": True, "quantidade_lixo": 3},
+            "aviso_lixo": None,
+        }
         report = self.client.post("/reports", headers=headers[0], json={
-            "region": "Centro", "address": "Rua de teste",
+            "status_result": result,
             "image": base64.b64encode(image.getvalue()).decode(),
         })
         self.assertEqual(report.status_code, 201)
         report_id = report.json()["id"]
-        self.assertEqual(len(self.client.get("/reports", headers=headers[0]).json()), 1)
+        history = self.client.get("/reports", headers=headers[0]).json()
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["status_result"], result)
+        self.assertEqual(float(history[0]["probability"]), 0.35)
+        self.assertNotIn("is_demo", history[0])
         self.assertEqual(self.client.get("/reports", headers=headers[1]).json(), [])
         self.assertEqual(self.client.get(f"/reports/{report_id}/image", headers=headers[0]).content, image.getvalue())
         self.assertEqual(self.client.get(f"/reports/{report_id}/image", headers=headers[1]).status_code, 404)
