@@ -71,10 +71,10 @@ class FakeCursor:
 
     def execute(self, query, params):
         if query.startswith("INSERT INTO app_reports"):
-            user_id, probability, image_type, image_data, status_result = params
+            user_id, address, probability, image_type, image_data, status_result = params
             self.lastrowid = len(self.connection.rows) + 1
             self.connection.rows.append({
-                "id": self.lastrowid, "user_id": user_id, "region": None, "address": None,
+                "id": self.lastrowid, "user_id": user_id, "region": None, "address": address,
                 "probability": probability, "is_demo": True, "image_type": image_type,
                 "image_data": image_data, "status_result": status_result, "created_at": "2026-12-09T19:30:00",
             })
