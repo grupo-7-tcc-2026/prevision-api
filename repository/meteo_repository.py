@@ -20,7 +20,8 @@ class MeteoRepository(object):
             "current": ["temperature_2m", "relative_humidity_2m", "rain"],
             "start_date": start_dt,
             "end_date": end_dt,
-            "timezone": "auto"
+            "timezone": "auto",
+            "temperature_unit": "celsius",
         }
         self.responses = None
 
