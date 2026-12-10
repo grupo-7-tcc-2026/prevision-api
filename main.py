@@ -224,6 +224,36 @@ def _com_s3(fn, *args):
         raise HTTPException(503, "Base de bueiros indisponivel no momento.")
 
 
+def _encontrar_distrito_mais_proximo(lat: float, lon: float) -> str:
+    df = pd.read_csv("data/trusted_district.csv", delimiter="|")
+    distancias = _haversine_m(
+        lat,
+        lon,
+        df["lat"].to_numpy(dtype=float),
+        df["long"].to_numpy(dtype=float),
+    )
+    return str(df.iloc[int(np.argmin(distancias))]["nome"])
+
+
+def _encontrar_distrito_referencia(
+    lat_ref: float,
+    lon_ref: float,
+    rua: str | None,
+) -> str:
+    if rua:
+        rua_normalizada = _normalizar(rua)
+        df = pd.read_csv("data/trusted_district.csv", delimiter="|")
+        for nome in df["nome"].astype(str):
+            distrito_normalizado = _normalizar(nome)
+            if (
+                rua_normalizada == distrito_normalizado
+                or rua_normalizada.endswith(distrito_normalizado)
+                or distrito_normalizado in rua_normalizada
+            ):
+                return nome
+    return _encontrar_distrito_mais_proximo(lat_ref, lon_ref)
+
+
 def _calcular_status(lat: float | None, long: float | None, rua: str | None) -> dict:
     """
     Informe OU (lat e long) OU rua.
@@ -274,7 +304,7 @@ def _calcular_status(lat: float | None, long: float | None, rua: str | None) -> 
     status = max(prob_media, key=prob_media.get)
     cap = bueiros["capacidade_escoamento_m3_s"]
 
-    return {
+    resultado = {
         "data_hora_consulta": datetime.now(ZoneInfo("America/Sao_Paulo")),
         "criterio_busca": criterio,
         "chuva_ultimas_3h_mm": chuva_3h,
@@ -297,6 +327,18 @@ def _calcular_status(lat: float | None, long: float | None, rua: str | None) -> 
             for r in bueiros.head(100).itertuples()
         ],
     }
+
+    distrito = _encontrar_distrito_referencia(lat_ref, lon_ref, rua)
+    resultado["distrito"] = distrito
+    try:
+        resultado["previsao_distrito"] = prever_distrito(distrito)
+    except HTTPException:
+        raise
+    except Exception as e:
+        resultado["previsao_distrito"] = {
+            "erro": f"Falha ao consultar a previsao do distrito: {e}",
+        }
+    return resultado
 
 
 class ModeloImagemIndisponivelError(Exception):
@@ -466,7 +508,12 @@ def prever_distrito(distrito: str):
     df = pd.read_csv("data/trusted_district.csv", delimiter="|")
     df_drenagem = pd.read_csv(
         "data/trusted_drainage.csv", delimiter=";")
-    linha = df[df['nome'] == distrito].iloc[0]
+    nomes_normalizados = df["nome"].astype(str).map(_normalizar)
+    linhas = df[nomes_normalizados == _normalizar(distrito)]
+    if linhas.empty:
+        raise HTTPException(404, f"Distrito nao encontrado: {distrito}")
+    linha = linhas.iloc[0]
+    distrito_encontrado = str(linha["nome"])
     lat = linha['lat']
     long = linha['long']
     data_atual = date.today()
@@ -482,7 +529,8 @@ def prever_distrito(distrito: str):
     df_final['long'] = long
     qt_trechos = (
         df_drenagem.loc[
-            df_drenagem['nome_distrito'] == distrito,
+            df_drenagem['nome_distrito'].astype(str).map(_normalizar)
+            == _normalizar(distrito_encontrado),
             'qt_trechos_drenagem'
         ].iloc[0]
     )
@@ -506,8 +554,6 @@ def prever_distrito(distrito: str):
     "clima_atual": clima_atual,
     "probabilidade_dia": float(risco_dia),
     "horarios": horarios
-    # "horarios": df_final['hora'],
-    # "probs": df_final['prob_alagamento']
 }
 
 @app.post("/prever")
