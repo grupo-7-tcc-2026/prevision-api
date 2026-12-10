@@ -40,6 +40,7 @@ def database():
             user=os.environ["MYSQL_USER"],
             password=os.environ["MYSQL_PASSWORD"],
             connection_timeout=5,
+            time_zone="+00:00",
         )
     except (mysql.connector.Error, ValueError):
         logger.exception("Could not connect to MySQL")
@@ -101,6 +102,7 @@ class FloodStatusResult(BaseModel):
 class ReportRequest(BaseModel):
     status_result: FloodStatusResult
     image: str | None = Field(default=None, max_length=7_000_000)
+    address: str | None = Field(default=None, max_length=255)
 
 
 def token_hash(token: str) -> str:
@@ -221,10 +223,11 @@ def create_report(body: ReportRequest, user=Depends(current_user)):
         try:
             cursor.execute(
                 "INSERT INTO app_reports "
-                "(user_id, probability, image_type, image_data, status_result) "
-                "VALUES (%s, %s, %s, %s, %s)",
+                "(user_id, address, probability, image_type, image_data, status_result) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
                 (
                     user["id"],
+                    (body.address or "").strip() or None,
                     probability,
                     image_type,
                     image_bytes,
@@ -250,6 +253,10 @@ def list_reports(user=Depends(current_user)):
             )
             reports = cursor.fetchall()
             for report in reports:
+                created_at = report.get("created_at")
+                if isinstance(created_at, datetime):
+                    # Sessao em UTC (ver database()); o "Z" deixa o navegador converter para o fuso do dispositivo.
+                    report["created_at"] = created_at.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
                 status_result = report.get("status_result")
                 if isinstance(status_result, str):
                     status_result = json.loads(status_result)
