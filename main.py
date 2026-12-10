@@ -415,10 +415,10 @@ _CAMPOS_STATUS = (
 
 @app.post("/status-alagamento")
 def status_alagamento_com_imagem(
-    lat: float | None = Form(default=None),
-    long: float | None = Form(default=None),
+    lat: str | None = Form(default=None),
+    long: str | None = Form(default=None),
     rua: str | None = Form(default=None),
-    imagem: UploadFile | None = File(default=None),
+    imagem: UploadFile | str | None = File(default=None),
 ):
     """multipart/form-data. Informe localizacao (lat+long OU rua), imagem, ou as duas:
       - so localizacao: igual ao GET;
@@ -426,7 +426,14 @@ def status_alagamento_com_imagem(
       - as duas: consulta de chuva + 'analise_imagem'.
     A analise da imagem NAO altera o status da chuva. Se o status for 'Nao alagamento'
     e houver lixo em quantidade >= LIXO_QTD_ALTO_RISCO, vem tambem 'aviso_lixo'."""
+    try:
+        lat = float(lat) if lat and lat.strip() else None
+        long = float(long) if long and long.strip() else None
+    except ValueError:
+        raise HTTPException(400, "lat e long devem ser numeros validos.")
     rua = rua.strip() if rua and rua.strip() else None
+    if isinstance(imagem, str):
+        imagem = None
     img = _ler_imagem_upload(imagem) if imagem is not None and imagem.filename else None
     tem_local = lat is not None or long is not None or rua is not None
     if not tem_local and img is None:
