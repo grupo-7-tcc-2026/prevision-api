@@ -56,7 +56,13 @@ class MysqlIntegrationTests(unittest.TestCase):
             "assertividade": 0.41,
             "acuracia_modelo": None,
             "bueiros": [],
-            "analise_imagem": {"disponivel": True, "quantidade_lixo": 3},
+            "analise_imagem": {
+                "imagem": "teste.jpg", "largura_imagem": 100, "altura_imagem": 100, "quantidade_lixo": 1,
+                "confianca_media": 73.14, "percentual_area_ocupada_estimado": 25.0,
+                "metrica_area": "Uniao das areas das caixas delimitadoras em relacao a area total da imagem.",
+                "deteccoes": [{"classe": "lixo", "confianca": 0.731424,
+                               "coordenadas": {"x1": 0.0, "y1": 0.0, "x2": 50.0, "y2": 50.0}}],
+            },
             "aviso_lixo": None,
         }
         report = self.client.post("/reports", headers=headers[0], json={

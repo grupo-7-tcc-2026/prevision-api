@@ -381,20 +381,8 @@ def _ler_imagem_upload(arquivo: UploadFile) -> Image.Image:
         raise HTTPException(422, msg)
 
 
-def _metricas_modelo_imagem(modelo):
-    """Precisao/recall/mAP de validacao gravados no best.pt pelo treino (se existirem)."""
-    try:
-        tm = (getattr(modelo, "ckpt", None) or {}).get("train_metrics") or {}
-        mapa = {"precisao": "metrics/precision(B)", "recall": "metrics/recall(B)",
-                "mAP50": "metrics/mAP50(B)", "mAP50_95": "metrics/mAP50-95(B)"}
-        out = {k: round(float(tm[v]), 4) for k, v in mapa.items() if v in tm}
-        return out or None
-    except Exception:
-        return None
-
-
-def _analisar_imagem(img: Image.Image) -> dict:
-    """Roda o YOLO (deteccao de lixo) e devolve se ha lixo e quantos itens."""
+def _analisar_imagem(img: Image.Image, nome: str | None = None) -> dict:
+    """Roda o YOLO (deteccao de lixo) e devolve quantidade, confianca e area ocupada."""
     try:
         modelo = _obter_modelo_imagem()
         conf_min = float(os.environ.get("IMAGEM_CONF") or 0.25)
@@ -407,23 +395,34 @@ def _analisar_imagem(img: Image.Image) -> dict:
         return {"disponivel": False, "erro": "Falha ao analisar a imagem."}
 
     caixas = resultado.boxes
+    nomes = getattr(modelo, "names", None) or {}
     deteccoes = []
     if caixas is not None and len(caixas):
-        for p, xyxy in zip(caixas.conf.tolist(), caixas.xyxy.tolist()):
+        for p, c, xyxy in zip(caixas.conf.tolist(), caixas.cls.tolist(), caixas.xyxy.tolist()):
             deteccoes.append({
-                "confianca": round(float(p), 4),
-                "caixa": dict(zip(("x1", "y1", "x2", "y2"), (round(float(v), 1) for v in xyxy))),
+                "classe": str(nomes.get(int(c), "lixo")),
+                "confianca": round(float(p), 6),
+                "coordenadas": dict(zip(("x1", "y1", "x2", "y2"), (round(float(v), 2) for v in xyxy))),
             })
     deteccoes.sort(key=lambda d: d["confianca"], reverse=True)
+
+    # Uniao das caixas (sem contar sobreposicao duas vezes) sobre a area total.
+    mascara = np.zeros((img.height, img.width), dtype=bool)
+    for d in deteccoes:
+        c = d["coordenadas"]
+        x1, y1 = max(0, int(c["x1"])), max(0, int(c["y1"]))
+        x2, y2 = min(img.width, int(np.ceil(c["x2"]))), min(img.height, int(np.ceil(c["y2"])))
+        mascara[y1:y2, x1:x2] = True
+    area_total = img.width * img.height
     confs = [d["confianca"] for d in deteccoes]
     return {
-        "disponivel": True,
-        "tem_lixo": len(deteccoes) > 0,
+        "imagem": nome,
+        "largura_imagem": img.width,
+        "altura_imagem": img.height,
         "quantidade_lixo": len(deteccoes),
-        "assertividade": round(sum(confs) / len(confs), 4) if confs else None,
-        "metricas_modelo": _metricas_modelo_imagem(modelo),
-        "confianca_minima": conf_min,
-        "imagem": {"largura": img.width, "altura": img.height},
+        "confianca_media": round(sum(confs) / len(confs) * 100, 2) if confs else 0.0,
+        "percentual_area_ocupada_estimado": round(float(mascara.sum()) / area_total * 100, 2),
+        "metrica_area": "Uniao das areas das caixas delimitadoras em relacao a area total da imagem.",
         "deteccoes": deteccoes[:IMAGEM_MAX_DETECCOES],
     }
 
@@ -442,7 +441,7 @@ def _aviso_lixo(status: str | None, analise: dict) -> str | None:
     """Modelo de chuva diz 'nao alagamento', mas a foto tem muito lixo: avisa do risco."""
     if status is None or _normalizar(status) != "nao alagamento":
         return None
-    if not analise.get("disponivel") or analise["quantidade_lixo"] < LIXO_QTD_ALTO_RISCO:
+    if analise.get("disponivel") is False or analise.get("quantidade_lixo", 0) < LIXO_QTD_ALTO_RISCO:
         return None
     return (f"Apesar de o modelo indicar não alagamento, a imagem mostra muito lixo "
             f"({analise['quantidade_lixo']} itens detectados). Caso chova, o lixo pode "
@@ -499,7 +498,7 @@ def status_alagamento_com_imagem(
         }
 
     if img is not None:
-        analise = _analisar_imagem(img)
+        analise = _analisar_imagem(img, getattr(imagem, "filename", None))
         resultado["analise_imagem"] = analise
         resultado["aviso_lixo"] = _aviso_lixo(resultado.get("status"), analise)
     return resultado

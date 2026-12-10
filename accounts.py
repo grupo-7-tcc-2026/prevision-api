@@ -24,6 +24,7 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 Image.MAX_IMAGE_PIXELS = 25_000_000
+IMAGE_AREA_METRIC = "Uniao das areas das caixas delimitadoras em relacao a area total da imagem."
 
 
 @contextmanager
@@ -107,6 +108,58 @@ class ReportRequest(BaseModel):
 
 def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def normalize_image_analysis(analysis: Any) -> Any:
+    """Converte analise_imagem salva no formato antigo para o atual, descartando campos descontinuados."""
+    if not isinstance(analysis, dict) or analysis.get("disponivel") is False:
+        return analysis
+    legacy_size = analysis.get("imagem") if isinstance(analysis.get("imagem"), dict) else {}
+    width = analysis.get("largura_imagem", legacy_size.get("largura"))
+    height = analysis.get("altura_imagem", legacy_size.get("altura"))
+    detections = []
+    for item in analysis.get("deteccoes") or []:
+        if not isinstance(item, dict):
+            continue
+        detections.append({
+            "classe": item.get("classe", "lixo"),
+            "confianca": item.get("confianca"),
+            "coordenadas": item.get("coordenadas", item.get("caixa")),
+        })
+    area = analysis.get("percentual_area_ocupada_estimado")
+    if area is None and width and height:
+        area = _union_area_percent([d["coordenadas"] for d in detections if d["coordenadas"]], width, height)
+    mean_confidence = analysis.get("confianca_media")
+    if mean_confidence is None and isinstance(analysis.get("assertividade"), (int, float)):
+        mean_confidence = round(analysis["assertividade"] * 100, 2)
+    return {
+        "imagem": analysis["imagem"] if isinstance(analysis.get("imagem"), str) else None,
+        "largura_imagem": width,
+        "altura_imagem": height,
+        "quantidade_lixo": analysis.get("quantidade_lixo", len(detections)),
+        "confianca_media": mean_confidence,
+        "percentual_area_ocupada_estimado": area,
+        "metrica_area": analysis.get("metrica_area", IMAGE_AREA_METRIC),
+        "deteccoes": detections,
+    }
+
+
+def _union_area_percent(boxes: list[dict], width: float, height: float) -> float:
+    clipped = [
+        (max(0, b["x1"]), max(0, b["y1"]), min(width, b["x2"]), min(height, b["y2"]))
+        for b in boxes
+    ]
+    clipped = [b for b in clipped if b[2] > b[0] and b[3] > b[1]]
+    xs = sorted({x for b in clipped for x in (b[0], b[2])})
+    area = 0.0
+    for left, right in zip(xs, xs[1:]):
+        end = float("-inf")
+        covered = 0.0
+        for _, y1, _, y2 in sorted((b for b in clipped if b[0] <= left and b[2] >= right), key=lambda b: b[1]):
+            covered += max(0.0, y2 - max(y1, end))
+            end = max(end, y2)
+        area += covered * (right - left)
+    return round(area / (width * height) * 100, 2)
 
 
 def current_user(authorization: str | None = Header(default=None)):
@@ -211,6 +264,8 @@ def create_report(body: ReportRequest, user=Depends(current_user)):
         image_type = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}[image_format]
 
     status_snapshot = body.status_result.model_dump(exclude_unset=True)
+    if "analise_imagem" in status_snapshot:
+        status_snapshot["analise_imagem"] = normalize_image_analysis(status_snapshot["analise_imagem"])
     probabilities = body.status_result.probabilidades
     probability = probabilities.get("Alagamento") if probabilities is not None else None
     try:
@@ -247,7 +302,7 @@ def list_reports(user=Depends(current_user)):
         cursor = connection.cursor(dictionary=True)
         try:
             cursor.execute(
-                "SELECT id, region, address, probability, created_at, status_result FROM app_reports "
+                "SELECT id, address, probability, created_at, status_result FROM app_reports "
                 "WHERE user_id = %s ORDER BY created_at DESC, id DESC LIMIT 100",
                 (user["id"],),
             )
@@ -262,6 +317,8 @@ def list_reports(user=Depends(current_user)):
                     status_result = json.loads(status_result)
                     report["status_result"] = status_result
                 if isinstance(status_result, dict):
+                    if "analise_imagem" in status_result:
+                        status_result["analise_imagem"] = normalize_image_analysis(status_result["analise_imagem"])
                     probabilities = status_result.get("probabilidades")
                     report["probability"] = probabilities.get("Alagamento") if isinstance(probabilities, dict) else None
             return reports

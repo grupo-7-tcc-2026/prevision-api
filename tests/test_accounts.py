@@ -1,5 +1,6 @@
 import base64
 import io
+import json
 import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
@@ -31,21 +32,19 @@ STATUS_RESULT = {
         "id_bueiro": 13612, "via": "Rua Jacarandá", "capacidade_escoamento_m3_s": 0.6140115432891593,
     }],
     "analise_imagem": {
-        "disponivel": True,
-        "tem_lixo": True,
-        "quantidade_lixo": 7,
-        "assertividade": 0.5935,
-        "metricas_modelo": {"precisao": 0.7263, "recall": 0.6544, "mAP50": 0.6777, "mAP50_95": 0.477},
-        "confianca_minima": 0.25,
-        "imagem": {"largura": 640, "altura": 480},
+        "imagem": "imagemTeste02.jpg",
+        "largura_imagem": 4160,
+        "altura_imagem": 3120,
+        "quantidade_lixo": 1,
+        "confianca_media": 73.14,
+        "percentual_area_ocupada_estimado": 49.28,
+        "metrica_area": "Uniao das areas das caixas delimitadoras em relacao a area total da imagem.",
         "deteccoes": [
-            {"confianca": 0.7449, "caixa": {"x1": 411.5, "y1": 368.2, "x2": 436.3, "y2": 395.1}},
-            {"confianca": 0.7279, "caixa": {"x1": 64.7, "y1": 180.2, "x2": 627.1, "y2": 347.9}},
-            {"confianca": 0.6492, "caixa": {"x1": 161.3, "y1": 308.6, "x2": 186.3, "y2": 331.7}},
-            {"confianca": 0.6387, "caixa": {"x1": 537.8, "y1": 306.8, "x2": 639.4, "y2": 358.0}},
-            {"confianca": 0.6315, "caixa": {"x1": 317.0, "y1": 312.0, "x2": 375.6, "y2": 332.0}},
-            {"confianca": 0.4263, "caixa": {"x1": 288.1, "y1": 354.3, "x2": 311.6, "y2": 368.2}},
-            {"confianca": 0.3357, "caixa": {"x1": 445.6, "y1": 330.5, "x2": 461.7, "y2": 339.6}},
+            {
+                "classe": "lixo",
+                "confianca": 0.731424,
+                "coordenadas": {"x1": 49.74, "y1": 1544.35, "x2": 4149.57, "y2": 3104.46},
+            },
         ],
     },
     "aviso_lixo": None,
@@ -78,7 +77,7 @@ class FakeCursor:
                 "probability": probability, "is_demo": True, "image_type": image_type,
                 "image_data": image_data, "status_result": status_result, "created_at": "2026-12-09T19:30:00",
             })
-        elif query.startswith("SELECT id, region"):
+        elif query.startswith("SELECT id, address"):
             columns = query.split(" FROM ", 1)[0].removeprefix("SELECT ").split(", ")
             self.result = [
                 {key: row[key] for key in columns}
@@ -139,7 +138,7 @@ class AccountsTests(unittest.TestCase):
         report = self.client.get("/reports").json()[0]
         self.assertEqual(report["status_result"], STATUS_RESULT)
         self.assertEqual(report["probability"], STATUS_RESULT["probabilidades"]["Alagamento"])
-        self.assertIsNone(report["region"])
+        self.assertNotIn("region", report)
         self.assertIsNone(report["address"])
         self.assertNotIn("is_demo", report)
         self.assertEqual(self.client.get(f"/reports/{report_id}/image").content, image.getvalue())
@@ -184,6 +183,34 @@ class AccountsTests(unittest.TestCase):
         report = self.client.get("/reports").json()[0]
         self.assertEqual(report["probability"], STATUS_RESULT["probabilidades"]["Alagamento"])
         self.assertEqual(report["status_result"]["assertividade"], STATUS_RESULT["assertividade"])
+
+    def test_legacy_image_analysis_is_converted_and_deprecated_fields_removed(self):
+        legacy = {
+            **STATUS_RESULT,
+            "analise_imagem": {
+                "disponivel": True, "tem_lixo": True, "quantidade_lixo": 2, "assertividade": 0.5,
+                "metricas_modelo": {"precisao": 0.7}, "confianca_minima": 0.25,
+                "imagem": {"largura": 100, "altura": 100},
+                "deteccoes": [
+                    {"confianca": 0.6, "caixa": {"x1": 0, "y1": 0, "x2": 50, "y2": 50}},
+                    {"confianca": 0.4, "caixa": {"x1": 25, "y1": 25, "x2": 75, "y2": 75}},
+                ],
+            },
+        }
+        self.connection.rows.append({
+            "id": 1, "user_id": self.user_id, "region": None, "address": None, "probability": None,
+            "image_type": None, "image_data": None, "status_result": json.dumps(legacy),
+            "created_at": "2026-12-09T19:30:00",
+        })
+        image = self.client.get("/reports").json()[0]["status_result"]["analise_imagem"]
+        self.assertEqual(image["percentual_area_ocupada_estimado"], 43.75)
+        self.assertEqual(image["confianca_media"], 50.0)
+        self.assertEqual(image["largura_imagem"], 100)
+        self.assertEqual(image["deteccoes"][0], {
+            "classe": "lixo", "confianca": 0.6, "coordenadas": {"x1": 0, "y1": 0, "x2": 50, "y2": 50},
+        })
+        for removed in ("disponivel", "tem_lixo", "assertividade", "metricas_modelo", "confianca_minima"):
+            self.assertNotIn(removed, image)
 
     def test_report_rejects_missing_result_and_invalid_image(self):
         self.assertEqual(self.client.post("/reports", json={"image": "invalid"}).status_code, 422)
